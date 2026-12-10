@@ -82,25 +82,85 @@ archives, indexes, licenses or maintenance files. No category names (including
   rejected explicitly rather than silently discarded; this is not a tool-agent
   serializer. Other metadata is never added to model input.
 
-All published categories from both datasets share **one 4 GB raw-file budget per
-load** (`LOAD_BYTES = 4_000_000_000` in `dataloader/utils.py`), not 4 GB per category
-or per GPU. Paths are deterministically shuffled with seed 42 and grouped by
-actual file sizes; each group is at most 4 GB unless a single file exceeds the
-budget (then it loads alone). Each loader pass selects the next group; all groups
-are visited before cycling. DDP ranks select the same group, then shard records.
-Small datasets fit in one group. An explicit single file is loaded as-is.
+### Token-weighted sampling (combined Open/Close root)
 
-File discovery uses `stat`, **not a full line-count scan**. Rank 0 logs the load
-round, file count and actual raw bytes before reading. Records/features for the
-current group are still held in memory; 4 GB is not a decoded RAM limit. Features
-with no supervised next-token targets after masking/truncation are skipped.
-Existing DDP behavior still uses the minimum batch count across ranks and fails
-if a rank has no usable samples in a group.
+For a combined download root, `--sampling auto` (the default) selects the DataX
+mixture. `--sampling datax` selects it explicitly. It interleaves seven pools:
 
-Sequences exceeding `max_seq_len` are still tail-truncated (no packing/windowing).
-The releases contain longer records; 8192 is a dataset recommendation, not a
-hard maximum. Restarting training starts file rotation from the first group;
-checkpoint/data-cursor handling is unchanged. No source data is modified.
+| Pool / flag name | Source | Target supervised-token share |
+| --- | --- | ---: |
+| `code` | Open code | 30% |
+| `periodicals` | Open periodicals | 25% |
+| `wiki` | Open wiki | 15% |
+| `books` | Open + Close books (one pool) | 10% |
+| `open_qa` | Open QA | 5% |
+| `close_qa` | Close ordinary QA/instructions/multi-turn | 12% |
+| `close_cot` | Close QA with paired `<think>...</think>` in assistant content | 3% |
+
+Close QA/CoT is classified **per record**, never guessed from a shard filename.
+Each global batch uses one pool on every DDP rank. The next batch comes from the
+pool with the lowest `consumed_global_loss_tokens / weight`. After a successful
+optimizer step, its counter increases by the actual global number of nonmasked
+shifted labels, **after truncation**. Thus weights specify long-run supervised
+token shares, not row repetition, batch frequency or file-size shares. Finite
+batches cause short-term deviations. Each enabled pool is offered within the
+first seven batches; unavailable/unsupervisable pools fail explicitly instead of
+silently changing the requested mixture.
+
+All pools share a **4 GB raw-window budget**, split as 1.20 / 1.00 / 0.60 / 0.40 /
+0.20 / 0.48 / 0.12 GB in the table's order. These byte budgets limit buffering;
+they do not determine the training ratio. Each pool refills independently when
+its window is consumed. JSONL is read incrementally from file/byte cursors, with
+bounded tokenization work queues, so no full-shard JSON list is loaded. Only a
+rank's own encoded features are retained. An individual record larger than its
+pool budget fails explicitly; records are never split or silently dropped for
+size. Decoded Python/features can consume much more RAM than the raw-byte budget.
+
+Files within each pool have a deterministic shuffled order. Books Open/Close
+share one traversal rather than assigning a large weight to the small Close
+book set. Close ordinary QA and CoT currently scan their shared source separately:
+unmatched records are not cached, but the physical disk reads can exceed the
+matched-record buffer budget. This does not rewrite or duplicate the datasets.
+Window-local batches are length-grouped/shuffled; DDP uses the minimum local
+batch count, logging any discarded rank-tail features.
+
+Rank 0 logs pool/window loads and, at each training log interval:
+`sampling_loss_tokens`, `sampling_shares`, and `sampling_cycles`. New checkpoints
+store **per-pool file/byte cursors, position inside each window, source cycle and
+committed token counters** in `progress.data_state`. Resume reconstructs only
+the saved active windows, not the entire dataset, and continues from the saved
+batch positions. Old checkpoints without mixture state start a new schedule
+while retaining model weights and global training progress. The sampling token
+counters start from that switch, not from all historical training.
+
+An exact sampling-state resume requires unchanged files (paths/sizes/mtimes),
+sampling weights, tokenizer,
+seed, batch size, GPU count and context length. Incompatible state fails rather
+than resetting silently. To intentionally change those sampling settings use
+`--reset-sampling-state` (weights/global training progress still resume).
+The AdamW optimizer remains freshly initialized on resume as before.
+
+Override only when needed, using nonnegative relative weights (zero/omitted
+pools are disabled; all enabled pools must exist), for example:
+
+~~~bash
+--sampling datax \
+--sampling-weights code=30,periodicals=25,wiki=15,books=10,open_qa=5,close_qa=12,close_cot=3
+~~~
+
+### Sequential compatibility mode
+
+`--sampling sequential` retains the original 4 GB file-group rotation. `auto`
+also uses this for a single file, subset or noncombined directory, unless
+`--sampling-weights` is supplied. Unlike the mixture, sequential rotation does
+not guarantee QA in each group or save its cursor; it starts at group one after
+restart. It uses `stat`, not a line-count prescan, and an oversized file loads
+alone. Both modes load only published `data/` for recognized release roots.
+
+Sequences exceeding `max_seq_len` remain tail-truncated (no packing/windowing).
+Records with no supervised next-token targets are skipped; an empty DDP pool
+fails on all ranks. The releases contain longer records; 8192 is a recommendation,
+not a hard maximum. No source data is modified.
 
 ## Training
 
@@ -112,15 +172,16 @@ memory; this example is not a memory benchmark.
 OMP_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false \
 torchrun --standalone --nproc-per-node=8 train.py \
   --model 2B --steps 1000000 --batch-size 1 --max-seq-len 8192 \
-  --data-dir /mnt/data/yuxu/datax-full-20261210 --num-workers 16 --lr 3e-4 \
+  --data-dir /mnt/data/yuxu/datax-full-20261210 --sampling datax --num-workers 16 --lr 3e-4 \
   --output-dir checkpoints/datax-2B \
   --log-interval 100 --save-interval 2000 --keep-checkpoints 1
 ~~~
 
 `data/` is an externally prepared local dataset directory, not included in this
 repository. Set `--data-dir` to your actual data location if different.
-Both Open and Close participate in the same 4 GB rotation. Long text/CoT is
-subject to the 8192-token tail truncation in this example. For startup
+Both Open and Close participate in the weighted mixture within a shared 4 GB
+raw-window budget. Long text/CoT is subject to the 8192-token tail truncation
+in this example. For startup
 diagnostics, use `--log-interval 1` to see the first optimizer step.
 
 A fresh output directory trains from random initialization. Existing checkpoints
@@ -141,7 +202,9 @@ The example saves every 2000 steps and retains the newest checkpoint.
 Run from the repository root after training has saved a checkpoint:
 
 ~~~bash
+python3 infer.py --checkpoint checkpoints/datax-2B --prompt "Hello, please introduce yourself"
 python3 infer.py --checkpoint checkpoints/datax-2B --prompt "你好，请介绍一下自己。"
+python3 infer.py --checkpoint checkpoints/datax-2B --prompt "1+1="
 python3 infer.py --checkpoint checkpoints/datax-2B --prompt "我为什么是我?"
 python3 infer.py --checkpoint checkpoints/datax-2B --prompt "世界上最高的是什么山"
 python3 infer.py --checkpoint checkpoints/datax-2B --prompt "世界上最可怕的物种是啥？并说明为啥可怕"

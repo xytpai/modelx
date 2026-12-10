@@ -17,7 +17,8 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from transformers import AutoTokenizer
 
-from dataloader import IGNORE_INDEX, PretrainDataLoader
+from dataloader import IGNORE_INDEX, PretrainDataLoader, DataXMixtureLoader, parse_sampling_weights
+from dataloader.sampling import combined_release_root
 from model import (
     DEFAULT_MODEL, MODELS, ModelArgs, Transformer,
     default_checkpoint_dir, get_config, token_loss,
@@ -98,13 +99,18 @@ def train(model, loader, optimizer, *, output, max_steps,
     distributed = isinstance(model, DDP)
     rank, world_size = (dist.get_rank(), dist.get_world_size()) if distributed else (0, 1)
     raw_model = model.module if distributed else model
+    mixed = isinstance(loader, DataXMixtureLoader)
+    if mixed and progress.get("data_state") is not None:
+        loader.load_state_dict(progress["data_state"])
+    elif progress.get("data_state") is not None:
+        raise ValueError("checkpoint has a mixed sampling state; use datax sampling or --reset-sampling-state")
     model.train()
     while steps < max_steps:
         start_step = steps
         loader.set_epoch(steps)  # Loader's shuffle API; use global step, not a pass counter.
         batches = iter(loader)
         try:
-            if distributed:
+            if distributed and not mixed:
                 first = next(batches, None)  # num_batches is known only after loading.
                 common = torch.tensor(loader.num_batches if first is not None else 0, device=device)
                 dist.all_reduce(common, op=dist.ReduceOp.MIN)
@@ -138,6 +144,8 @@ def train(model, loader, optimizer, *, output, max_steps,
                     loss_value = loss.detach().item()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
                 optimizer.step()
+                if mixed:
+                    loader.commit_batch(batch_targets)
                 steps += 1
                 input_tokens += batch_inputs
                 loss_tokens += batch_targets
@@ -147,12 +155,16 @@ def train(model, loader, optimizer, *, output, max_steps,
                         lr=optimizer.param_groups[0]["lr"],
                         input_tokens=input_tokens, loss_tokens=loss_tokens,
                     )
+                    if mixed:
+                        record.update(loader.sampling_stats())
                     if steps % log_interval == 0:
                         loss_history.append((steps, loss_value))
                         if rank == 0:
                             print(json.dumps(record), flush=True)
                     if steps % save_interval == 0:
                         if rank == 0:
+                            if mixed:
+                                record["data_state"] = loader.state_dict()
                             save_checkpoint(
                                 output, raw_model.state_dict(), record, loss_history,
                                 keep_checkpoints=keep_checkpoints,
@@ -184,7 +196,13 @@ def main(argv=None) -> None:
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--tokenizer", default=TOKENIZER_NAME, help="Hugging Face tokenizer name or local directory")
-    parser.add_argument("--data-dir", default=None, help="DataX Open/Close repo, combined download root, data subset, or JSONL file; rotate 4GB file groups (default: repository data/)")
+    parser.add_argument("--data-dir", default=None, help="DataX Open/Close repo, combined download root, data subset, or JSONL file; combined roots auto-enable weighted sampling (default: repository data/)")
+    parser.add_argument("--sampling", choices=("auto", "datax", "sequential"), default="auto",
+                        help="auto: use token-weighted datax mixing for a combined Open/Close root; otherwise sequential")
+    parser.add_argument("--sampling-weights", type=parse_sampling_weights, default=None,
+                        help="relative supervised-token weights, e.g. code=30,periodicals=25,wiki=15,books=10,open_qa=5,close_qa=12,close_cot=3")
+    parser.add_argument("--reset-sampling-state", action="store_true",
+                        help="explicitly discard saved data cursors/token counters when changing data or sampling settings")
     parser.add_argument("--output-dir", type=Path, default=None, help="checkpoint/output directory; existing checkpoints are resumed (default: repository checkpoints/datax-<model>)")
     cli = parser.parse_args(argv)
     try:
@@ -238,12 +256,25 @@ def run(cli) -> None:
         model = DDP(model, device_ids=[int(os.environ["LOCAL_RANK"])],
                     broadcast_buffers=False, find_unused_parameters=args.ffn_type == "moe")
     torch.manual_seed(cli.seed + rank)
-    loader = PretrainDataLoader(
-        tokenizer, root=cli.data_dir if cli.data_dir is not None else DATA_DIR,
-        batch_size=cli.batch_size,
+    root = cli.data_dir if cli.data_dir is not None else DATA_DIR
+    sampling = getattr(cli, "sampling", "auto")
+    sampling_weights = getattr(cli, "sampling_weights", None)
+    mixed = sampling == "datax" or (sampling == "auto" and (
+        combined_release_root(root) or sampling_weights is not None
+    ))
+    if sampling == "sequential" and sampling_weights is not None:
+        raise ValueError("--sampling-weights cannot be used with sequential sampling")
+    loader_type = DataXMixtureLoader if mixed else PretrainDataLoader
+    loader = loader_type(
+        tokenizer, root=root, batch_size=cli.batch_size,
         max_seq_len=args.max_seq_len, num_workers=cli.num_workers, seed=cli.seed,
         rank=rank, world_size=world_size,
+        **({"sampling_weights": sampling_weights} if mixed else {}),
     )
+    if getattr(cli, "reset_sampling_state", False):
+        progress = {k: v for k, v in progress.items() if k != "data_state"}
+    if mixed and progress.get("data_state") is None and rank == 0:
+        print("[Sampling] No saved mixture state; starting new pool cursors and token counters.", flush=True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=cli.lr)
     if rank == 0:
         output.mkdir(parents=True, exist_ok=True)

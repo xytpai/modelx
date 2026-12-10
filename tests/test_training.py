@@ -632,3 +632,73 @@ def test_cli_default_data_directory_uses_new_loader_from_any_cwd(
     ])
     assert seen == [True]
     assert load_checkpoint(output)[2]["progress"]["step"] == 1
+
+
+def test_cli_auto_datax_mixture_resume_and_explicit_reset(
+    tmp_path, monkeypatch, tiny_args, local_tokenizer, cpu_cli,
+):
+    from test_task_weights import make_release
+    from dataloader import DataXMixtureLoader
+
+    root = make_release(tmp_path / "release", count=4)
+    output = tmp_path / "mixed-run"
+    monkeypatch.setattr(training, "get_config", lambda *a, **kw: tiny_args)
+    original_train = training.train
+    loaders = []
+
+    def inspect(model, loader, optimizer, **kwargs):
+        assert isinstance(loader, DataXMixtureLoader)
+        loaders.append(loader)
+        return original_train(model, loader, optimizer, **kwargs)
+
+    monkeypatch.setattr(training, "train", inspect)
+    cli = [
+        "--data-dir", str(root), "--output-dir", str(output),
+        "--tokenizer", str(local_tokenizer[1]), "--num-workers", "1",
+        "--log-interval", "1", "--save-interval", "1", "--keep-checkpoints", "1",
+    ]
+    training.main([*cli, "--steps", "7"])
+    _, _, first = load_checkpoint(output)
+    assert first["progress"]["data_state"] == loaders[-1].state_dict()
+    assert all(v > 0 for v in first["progress"]["sampling_loss_tokens"].values())
+    training.main([*cli, "--steps", "14"])
+    _, _, second = load_checkpoint(output)
+    assert second["progress"]["step"] == 14
+    assert second["progress"]["data_state"] == loaders[-1].state_dict()
+    assert all(second["progress"]["sampling_loss_tokens"][k] >= v
+               for k, v in first["progress"]["sampling_loss_tokens"].items())
+    assert sum(second["progress"]["sampling_loss_tokens"].values()) == second["progress"]["loss_tokens"]
+    # An intentional weight change must not silently throw away saved positions.
+    with pytest.raises(ValueError, match="incompatible"):
+        training.main([*cli, "--steps", "15", "--sampling-weights", "code=1"])
+    training.main([*cli, "--steps", "15", "--sampling-weights", "code=1",
+                   "--reset-sampling-state"])
+    _, _, third = load_checkpoint(output)
+    assert third["progress"]["step"] == 15
+    assert set(third["progress"]["sampling_loss_tokens"]) == {"code"}
+    assert third["progress"]["data_state"]["pools"]["code"]["steps"] == 1
+    assert third["progress"]["loss_tokens"] > sum(third["progress"]["sampling_loss_tokens"].values())
+
+
+def test_cli_switches_old_checkpoint_to_mixture_without_resetting_training_step(
+    tmp_path, monkeypatch, tiny_args, local_tokenizer, data_file, cpu_cli,
+):
+    from test_task_weights import make_release
+    monkeypatch.setattr(training, "get_config", lambda *a, **kw: tiny_args)
+    output = tmp_path / "old-to-mix"
+    cli = [
+        "--output-dir", str(output), "--tokenizer", str(local_tokenizer[1]),
+        "--num-workers", "1", "--log-interval", "1", "--save-interval", "1",
+        "--keep-checkpoints", "1",
+    ]
+    training.main([*cli, "--data-dir", str(data_file), "--steps", "2"])
+    _, _, old = load_checkpoint(output)
+    assert "data_state" not in old["progress"]
+    root = make_release(tmp_path/"release", count=4)
+    training.main([*cli, "--data-dir", str(root), "--steps", "9"])
+    _, _, new = load_checkpoint(output)
+    assert new["progress"]["step"] == 9
+    assert len(new["loss_history"]) == 9
+    assert sum(v["steps"] for v in new["progress"]["data_state"]["pools"].values()) == 7
+    assert all(v > 0 for v in new["progress"]["sampling_loss_tokens"].values())
+    assert new["progress"]["loss_tokens"] == old["progress"]["loss_tokens"] + sum(new["progress"]["sampling_loss_tokens"].values())
