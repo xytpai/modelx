@@ -45,14 +45,22 @@ hf download xytpai/datax --repo-type dataset --local-dir datax
 md5sum -c MD5SUMS
 ~~~
 
-The current loader supports ordinary user/assistant conversations and book/wiki
-text. It loads records and encoded samples into memory rather than streaming,
-and tail-truncates sequences exceeding `max_seq_len`.
+The loader supports `messages` conversations and `text` records from books,
+wiki, periodicals and code. Text is encoded **as stored**, including its existing
+titles, chapter context and code fences; `meta` is not added to model input.
+There is no extra continuation instruction, title/chapters prefix, or
+`User:/Assistant:` wrapper for text. Text tokens and final EOS use standard
+next-token loss (the first token is context, with no BOS added); there is no
+artificial opening/answer split. Conversations retain the existing role template
+and assistant-only supervision, matching the chat inference template.
+
+Records and encoded samples are still loaded into memory rather than streamed,
+and sequences exceeding `max_seq_len` are tail-truncated as before.
 
 CoT messages additionally render `reasoning_content` as
 `<think>...</think>` before the original `content`. Assistant reasoning and
 answers are supervised by role, ignoring source `loss` flags, just like ordinary
-QA. Text continuation, final EOS, truncation, reading and batching are unchanged.
+QA. Final EOS, truncation, reading and batching are unchanged.
 
 Agent tool definitions/calls are not supported in this update. The file finder
 temporarily excludes `agent/` directories, including explicit paths under
@@ -61,11 +69,17 @@ local file selection; it does not delete data or update the remote dataset.
 Long CoT may be truncated by the existing `max_seq_len`; choose the context
 length and subset accordingly. No new CLI options or streaming are introduced.
 
-When scanning directories, the file finder shuffles code JSONL shards with a
-fixed seed (42) and keeps `ceil(number_of_code_files / 10)` of them: currently
-11 of 107 files. This is a file-level subset, not an exact 10% sample of rows.
-All ranks and passes use the same selected shards; other categories are
-unchanged. An explicitly specified single JSONL file is still loaded as-is.
+When scanning directories, code JSONL shards are loaded in rotating groups
+targeting **32 GB of raw files per load** (`32_000_000_000` bytes). The file count
+is `floor(number_of_code_files * 32GB / total_code_bytes)`, clamped to
+`[1, number_of_code_files]`. Files are shuffled once with fixed seed 42; each
+loader pass selects the next group, with a possibly smaller final group, then
+cycles back to the first. All ranks select the same group before record sharding.
+This is an average-size estimate, **not a hard file-size or RAM limit**: uneven
+or oversized shards can exceed 32 GB, and decoded records/features need extra
+memory. Other categories still load normally on every pass. An explicitly
+specified single JSONL file is still loaded as-is. Restarting training starts
+file rotation from the first group; checkpoint/data-cursor handling is unchanged.
 No source files are deleted or changed.
 
 ## Training

@@ -28,6 +28,7 @@ class PretrainDataLoader:
         self.eos_token_id = int(tokenizer.eos_token_id)
         self.epoch = 0
         self.num_batches = 0
+        self._load_round = 0  # Separate from epoch, which train.py sets to global step.
 
     def set_epoch(self, epoch):
         self.epoch = epoch
@@ -46,29 +47,8 @@ class PretrainDataLoader:
         return sample
     
     def _text_to_sample(self, record):
-        text = record["text"]
-        meta = record.get("meta") or {}
-        fields = []
-        title = meta.get("title")
-        chapters = meta.get("chapters")
-        if isinstance(title, str) and title.strip():
-            fields.append(f"title: {title.strip()}")
-        if isinstance(chapters, list):
-            names = [item.strip() for item in chapters if isinstance(item, str) and item.strip()]
-            if names:
-                fields.append("chapters: " + " / ".join(names))
-        cut = min(128, max(1, len(text) // 10))
-        if cut >= len(text):
-            cut = len(text) - 1
-        opening, answer = text[:cut], text[cut:]
-        user = "根据以下原文开头续写后文，保持原文风格，不要重复开头。"
-        if fields:
-            user += "\n" + "\n".join(fields)
-        user += "\n原文开头：\n" + opening
-        return self._messages_to_sample([
-            {"role": "user", "content": user},
-            {"role": "assistant", "content": answer},
-        ])
+        # DataX text already includes its context; do not duplicate meta or add QA.
+        return [(record["text"], True)]
 
     def _to_sample(self, record):
         if "messages" in record:
@@ -80,7 +60,9 @@ class PretrainDataLoader:
 
     def _encode(self, sample):
         """
-        Return (ids, labels). Prompts and role headers are -100; the answer and the final EOS keep their token ids.
+        Return (ids, labels). Raw text, assistant content and final EOS keep
+        their token ids; conversation prompts and role headers are -100.
+        Training shifts targets once, so the first token is context only.
         
         sample = [
             ("User: ", False),
@@ -129,7 +111,8 @@ class PretrainDataLoader:
         }
 
     def __iter__(self):
-        jsonl_files = find_jsonl_files(self.root)
+        jsonl_files = find_jsonl_files(self.root, load_round=self._load_round)
+        self._load_round += 1
         if self.rank == 0:
             print(f"[Rank0] Found {len(jsonl_files)} jsonl files.", flush=True)
         records = load_jsonl_files(jsonl_files, self.num_workers, self.rank, self.world_size)

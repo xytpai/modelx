@@ -250,11 +250,11 @@ def test_torchrun_cli_moe_resume_and_single_gpu_inference(tmp_path):
 def test_book_and_qa_ddp_matches_global_token_weighted_reference(tmp_path):
     result = launch(tmp_path / "books-mixed", "books-mixed")
     logs = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{"step"')]
-    assert len(logs) == 1 and logs[0]["loss_tokens"] == 5
+    assert len(logs) == 1 and logs[0]["loss_tokens"] == 22
 
 
 def books_mixed_worker(output):
-    """Same QA loader on both ranks: book continuation versus ordinary QA."""
+    """Raw book LM on one rank and assistant-only QA on the other."""
     from dataloader import PretrainDataLoader
 
     class CharacterTokenizer:
@@ -269,7 +269,8 @@ def books_mixed_worker(output):
         data = output / "samples.jsonl"
         if rank == 0:
             data.write_text("\n".join(json.dumps(r) for r in [
-                {"id": "book", "language": "en", "meta": {"title": "ignored"}, "text": "ABC"},
+                {"id": "book", "language": "en", "meta": {"title": "ignored"},
+                 "text": "ABCDEFGHIJKLMNOPQRST"},
                 {"id": "qa", "language": "en", "meta": {}, "messages": [
                     {"role": "user", "content": "Q"}, {"role": "assistant", "content": "A"},
                 ]},
@@ -290,7 +291,11 @@ def books_mixed_worker(output):
             for line in data.read_text().splitlines()
         ]
         target_counts = [(b["labels"][:, 1:] != -100).sum().item() for b in ref_batches]
-        assert target_counts == [3, 2]
+        assert target_counts == [20, 2]
+        # Independent raw-text check: no prompt, title, or artificial split.
+        expected_ids = CharacterTokenizer().encode("ABCDEFGHIJKLMNOPQRST") + [0]
+        assert ref_batches[0]["input_ids"][0, :21].tolist() == expected_ids
+        assert ref_batches[0]["labels"][0, :21].tolist() == expected_ids
         ref_optimizer = torch.optim.SGD(reference.parameters(), lr=0.01)
         ref_optimizer.zero_grad(set_to_none=True)
         expected = 0
@@ -315,7 +320,7 @@ def books_mixed_worker(output):
             torch.testing.assert_close(param, dict(reference.named_parameters())[name], atol=1e-6, rtol=1e-5)
         if rank == 0:
             progress = training.load_checkpoint(output)[2]["progress"]
-            assert progress["loss_tokens"] == 5
+            assert progress["loss_tokens"] == 22
             assert progress["input_tokens"] == sum(int(b["attention_mask"].sum()) for b in ref_batches)
     finally:
         dist.destroy_process_group()

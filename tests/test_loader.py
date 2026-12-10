@@ -107,25 +107,55 @@ def test_conversation_order_and_only_assistant_content_is_supervised(tmp_path):
     assert "DO_NOT_ENCODE" not in "".join(part for part, _ in sample)
 
 
-@pytest.mark.parametrize("source", ["books", "wiki", "other"])
-@pytest.mark.parametrize("text", ["AB", "这是原文开头。后面是真实原文。", "😊你好🌍世界", "文" * 1500])
-def test_text_sources_share_neutral_prompt_and_exact_suffix(tmp_path, source, text):
-    r = text_record(text, title=" 测试标题 ", chapters=[" 概述 ", "", "正文"],
+@pytest.mark.parametrize("source", ["books", "wiki", "periodicals", "code", "other"])
+@pytest.mark.parametrize("text", ["A", "AB", "这是原文开头。后面是真实原文。", "😊你好🌍世界", "文" * 1500])
+def test_text_sources_preserve_exact_text_and_ignore_meta(tmp_path, source, text):
+    r = text_record(text, title="DO_NOT_ENCODE", chapters=["DO_NOT_ENCODE"],
                     source_url="DO_NOT_ENCODE")
     original = deepcopy(r)
     loader = Loader(Tokenizer(), tmp_path / source)
     sample = loader._to_sample(r)
-    user, answer = sample[1][0], sample[3][0]
-    assert user.startswith("根据以下原文开头续写后文，保持原文风格，不要重复开头。")
-    assert "\ntitle: 测试标题\nchapters: 概述 / 正文\n" in user
-    assert "DO_NOT_ENCODE" not in user and "书名：" not in user
-    opening = user.split("\n原文开头：\n", 1)[1]
-    assert len(opening) == min(128, max(1, len(text) // 10))
-    assert opening + answer == text
+    assert sample == [(text, True)]
     ids, labels = loader._encode(sample)
-    assert labels[-len(answer)-1:] == Tokenizer().encode(answer) + [0]
-    assert labels[:-len(answer)-1] == [IGNORE_INDEX] * (len(ids) - len(answer) - 1)
+    assert ids == labels == Tokenizer().encode(text) + [Tokenizer.eos_token_id]
     assert r == original
+
+
+@pytest.mark.parametrize("text,meta", [
+    ("# Book\\n\\n## Chapter\\nBody", {"title": "Book", "chapters": ["Chapter"]}),
+    ("# repo/src/main.py\\n\\n```python\\nprint('hello')\\n```", {"title": "main.py"}),
+    ("  # Article\\n\\nOriginal text.\\n", None),
+    # These may be literal content; do not strip or interpret them as wrappers.
+    ("User: quoted text\\nAssistant: quoted reply", {}),
+    ("<think>Literal markup</think>", {}),
+])
+def test_saved_context_and_literal_markers_are_not_rewritten(tmp_path, text, meta):
+    record = {"text": text, "meta": meta}
+    original = deepcopy(record)
+    path = write(tmp_path / "one.jsonl", record)
+    loader = Loader(Tokenizer(), path, num_workers=1)
+    assert loader._to_sample(record) == [(text, True)]
+    batch = next(iter(loader))
+    width = len(text) + 1
+    expected = Tokenizer().encode(text) + [Tokenizer.eos_token_id]
+    assert batch["input_ids"][0, :width].tolist() == expected
+    assert batch["labels"][0, :width].tolist() == expected
+    assert (batch["labels"][0, width:] == IGNORE_INDEX).all()
+    assert record == original
+
+
+def test_raw_text_loss_predicts_next_tokens_and_eos_not_padding(tmp_path):
+    from model import token_loss
+
+    path = write(tmp_path / "one.jsonl", text_record("ABC", title="DO_NOT_ENCODE"))
+    batch = next(iter(Loader(Tokenizer(), path, num_workers=1)))
+    logits = torch.randn(1, batch["input_ids"].shape[1], 128)
+    actual = token_loss(logits[:, :-1], batch["labels"][:, 1:])
+    expected = torch.nn.functional.cross_entropy(
+        logits[0, :3], torch.tensor([ord("B"), ord("C"), Tokenizer.eos_token_id]),
+    )
+    torch.testing.assert_close(actual, expected)
+    assert int((batch["labels"][:, 1:] != IGNORE_INDEX).sum()) == 3
 
 
 def test_mixed_recursive_loading_padding_and_real_eos(tmp_path):
@@ -144,7 +174,8 @@ def test_mixed_recursive_loading_padding_and_real_eos(tmp_path):
         assert (ids[length:] == 0).all()
         assert (labels[length:] == IGNORE_INDEX).all()
         assert (mask[:length] == 1).all() and (mask[length:] == 0).all()
-    assert int((batch["labels"] != IGNORE_INDEX).sum()) == 3 + 5 + 4
+    assert int((batch["labels"] != IGNORE_INDEX).sum()) == 4 + 6 + 4
+    assert int((batch["labels"][:, 1:] != IGNORE_INDEX).sum()) == 3 + 5 + 4
 
 
 @pytest.mark.parametrize("record", [qa(), text_record("书籍和百科原文" * 100)])
@@ -154,7 +185,10 @@ def test_qa_and_text_tail_truncation_preserves_ids_and_labels(tmp_path, record):
     ids, labels = loader._encode(sample)
     path = write(tmp_path / "one.jsonl", record)
     first_answer = next(i for i, label in enumerate(labels) if label != IGNORE_INDEX)
-    for limit in (None, len(ids) + 1, len(ids), len(ids) - 1, first_answer + 1, first_answer):
+    limits = (None, len(ids) + 1, len(ids), len(ids) - 1, first_answer + 1)
+    if first_answer > 0:  # Text has no masked prompt; avoid a zero-length limit.
+        limits += (first_answer,)
+    for limit in limits:
         limited = Loader(Tokenizer(), path, max_seq_len=limit, num_workers=2)
         assert limited._encode(sample) == (ids[:limit], labels[:limit])
         batch = next(iter(limited))

@@ -117,8 +117,8 @@ def train(model, loader, optimizer, *, output, max_steps,
                 tokens, labels = batch["input_ids"].to(device), batch["labels"].to(device)
                 optimizer.zero_grad(set_to_none=True)
                 with torch.autocast(device.type, dtype=torch.bfloat16):
-                    # QA and text-continuation share the same mask and one shift.
-                    # User (including the text opening) is context, not a target.
+                    # Shift once for raw-text LM and assistant-only conversation loss.
+                    # Conversation prompts and padding are already masked by the loader.
                     loss = token_loss(model(tokens)[:, :-1], labels[:, 1:])
                 batch_inputs = int(batch["attention_mask"].sum())
                 batch_targets = int((batch["labels"][:, 1:] != IGNORE_INDEX).sum())

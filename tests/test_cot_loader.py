@@ -74,12 +74,10 @@ def test_cot_uses_original_truncation_and_batching(tmp_path):
         assert batch["labels"][0, :width].tolist() == labels[:limit]
 
 
-def test_text_continuation_stays_original_qa():
+def test_raw_text_is_not_treated_as_cot_or_qa():
     loader = PretrainDataLoader(Tokenizer(), "/unused")
-    record = {"text": "Original text to continue", "meta": {"title": "Book"}}
+    record = {"text": "# Book\\n\\nOriginal text to continue", "meta": {"title": "Book"}}
     sample = loader._to_sample(record)
-    assert len(sample) == 4
-    assert sample[0] == ("User: ", False)
-    assert sample[2] == ("\nAssistant: ", False)
-    assert sample[1][0].split("\n原文开头：\n", 1)[1] + sample[3][0] == record["text"]
-    assert sample[1][1] is False and sample[3][1] is True
+    assert sample == [(record["text"], True)]
+    ids, labels = loader._encode(sample)
+    assert ids == labels == Tokenizer().encode(record["text"]) + [0]
