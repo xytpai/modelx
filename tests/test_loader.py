@@ -51,13 +51,13 @@ def test_public_api_and_training_use_new_implementation():
     assert training.IGNORE_INDEX == IGNORE_INDEX == -100
 
 
-def test_find_files_recursive_line_count_and_path_order(tmp_path):
+def test_find_files_recursive_path_order(tmp_path):
     b = write(tmp_path / "wiki" / "b.jsonl", text_record())
     a = write(tmp_path / "books" / "a.jsonl", text_record())
     c = write(tmp_path / "qa" / "nested" / "c.jsonl", qa(0), qa(1))
     (tmp_path / "ignore.txt").write_text("not JSONL")
     (tmp_path / "directory.jsonl").mkdir()
-    assert find_jsonl_files(tmp_path) == [a, b, c]
+    assert find_jsonl_files(tmp_path) == sorted([a, b, c], key=str)
     assert find_jsonl_files(a) == [a]
     assert find_jsonl_files(tmp_path / "directory.jsonl") == []
     with pytest.raises(FileNotFoundError):
@@ -191,6 +191,9 @@ def test_qa_and_text_tail_truncation_preserves_ids_and_labels(tmp_path, record):
     for limit in limits:
         limited = Loader(Tokenizer(), path, max_seq_len=limit, num_workers=2)
         assert limited._encode(sample) == (ids[:limit], labels[:limit])
+        if not any(t != IGNORE_INDEX for t in labels[:limit][1:]):
+            assert list(limited) == []  # No supervised next-token targets remain.
+            continue
         batch = next(iter(limited))
         length = len(ids[:limit])
         assert int(batch["attention_mask"].sum()) == length
@@ -318,7 +321,7 @@ def test_progress_is_single_line_rank_zero_only_and_logs_are_clean(
     stdout = capsys.readouterr().out
     if rank == 0:
         assert stdout.splitlines() == [
-            "[Rank0] Found 1 jsonl files.",
+            f"[Rank0] Load round=1: files=1, raw_bytes={(tmp_path / 'one.jsonl').stat().st_size:,}, raw_GB=0.000",
             f"[Data] Rank 0 shard: samples=2, tokens={tokens:,} "
             "(after truncation, no padding)",
         ]
@@ -370,7 +373,7 @@ def test_summary_counts_all_samples_and_unpadded_retained_tokens(tmp_path, capsy
     assert tokens < sum(b["input_ids"].numel() for b in all_batches)
     loader.set_epoch(1)
     list(loader)
-    assert capsys.readouterr().out == output  # No cumulative/double counting.
+    assert capsys.readouterr().out == output.replace("round=1:", "round=2:")
 
 
 def test_empty_dataset_summary_has_zero_counts(tmp_path, capsys):
@@ -380,37 +383,34 @@ def test_empty_dataset_summary_has_zero_counts(tmp_path, capsys):
     assert "[Data] Total: samples=0, tokens=0" in capsys.readouterr().out
 
 
-def test_agent_directory_is_excluded_before_reading(tmp_path):
+def test_category_names_do_not_filter_current_schema_records(tmp_path):
     root = tmp_path / "dataset" / "data"
     normal = write(root / "qa" / "one.jsonl", qa())
     cot = write(root / "cot" / "one.jsonl", {
+        "meta": {"train_turns_mask": [False, True]},
         "messages": [
             {"role": "user", "content": "Q"},
-            {"role": "assistant", "content": "A", "reasoning_content": "Think"},
+            {"role": "assistant", "content": "<think>Think</think>\\nA"},
         ],
     })
-    agent = root / "agent" / "Code_Agent" / "one.jsonl"
-    agent.parent.mkdir(parents=True)
-    agent.write_text("{invalid: must not be read}\n")
-    expected = sorted([normal, cot], key=str)
+    agent = write(root / "agent" / "nested" / "one.jsonl", qa(1))
+    expected = sorted([normal, cot, agent], key=str)
     assert find_jsonl_files(root) == expected
     assert find_jsonl_files(root.parent) == expected
-    assert find_jsonl_files(root / "agent") == []
-    assert find_jsonl_files(agent.parent) == []
-    assert find_jsonl_files(agent) == []
-    batches = list(Loader(Tokenizer(), root, batch_size=2, max_seq_len=128, num_workers=1))
-    assert len(batches) == 1 and batches[0]["input_ids"].shape[0] == 2
+    assert find_jsonl_files(root / "agent") == [agent]
+    assert find_jsonl_files(agent) == [agent]
+    batches = list(Loader(Tokenizer(), root, batch_size=3, max_seq_len=128, num_workers=1))
+    assert len(batches) == 1 and batches[0]["input_ids"].shape[0] == 3
 
 
-def test_agent_filter_is_directory_based_not_content_or_substring(tmp_path, monkeypatch):
-    # An unrelated workspace ancestor called agent must not hide ordinary data.
+def test_agent_named_ancestors_and_relative_paths_are_not_blacklisted(tmp_path, monkeypatch):
     root = tmp_path / "agent" / "workspace" / "data"
-    keep = write(root / "qa" / "agent.jsonl", qa())
-    keep_other = write(root / "agent_notes" / "one.jsonl", qa(1))
-    write(root / "nested" / "agent" / "one.jsonl", qa(2))
-    assert set(find_jsonl_files(root)) == {keep, keep_other}
-    assert find_jsonl_files(keep) == [keep]
-    blocked = write(root / "agent" / "Code_Agent" / "one.jsonl", qa(3))
-    monkeypatch.chdir(blocked.parent)
-    assert find_jsonl_files(".") == []
-    assert find_jsonl_files(blocked.name) == []
+    paths = [
+        write(root / "qa" / "agent.jsonl", qa()),
+        write(root / "agent_notes" / "one.jsonl", qa(1)),
+        write(root / "nested" / "agent" / "one.jsonl", qa(2)),
+    ]
+    assert set(find_jsonl_files(root)) == set(paths)
+    monkeypatch.chdir(paths[-1].parent)
+    assert find_jsonl_files(".") == [Path("one.jsonl")]
+    assert find_jsonl_files(paths[-1].name) == [Path("one.jsonl")]

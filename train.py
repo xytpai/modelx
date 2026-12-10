@@ -184,7 +184,7 @@ def main(argv=None) -> None:
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--tokenizer", default=TOKENIZER_NAME, help="Hugging Face tokenizer name or local directory")
-    parser.add_argument("--data-dir", default=None, help="recursively read all *.jsonl in a directory; accepts QA messages and book/wiki text (default: repository data/)")
+    parser.add_argument("--data-dir", default=None, help="DataX Open/Close repo, combined download root, data subset, or JSONL file; rotate 4GB file groups (default: repository data/)")
     parser.add_argument("--output-dir", type=Path, default=None, help="checkpoint/output directory; existing checkpoints are resumed (default: repository checkpoints/datax-<model>)")
     cli = parser.parse_args(argv)
     try:

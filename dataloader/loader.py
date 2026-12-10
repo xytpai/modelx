@@ -33,26 +33,44 @@ class PretrainDataLoader:
     def set_epoch(self, epoch):
         self.epoch = epoch
     
-    def _messages_to_sample(self, messages):
+    def _messages_to_sample(self, messages, train_turns_mask=None):
+        if not isinstance(messages, list) or not messages:
+            raise ValueError("messages must be a nonempty list")
+        if train_turns_mask is not None and (
+            not isinstance(train_turns_mask, list)
+            or len(train_turns_mask) != len(messages)
+            or any(type(flag) is not bool for flag in train_turns_mask)
+        ):
+            raise ValueError("meta.train_turns_mask must contain one boolean per message")
         sample = []
         for index, message in enumerate(messages):
+            if (not isinstance(message, dict) or set(message) != {"role", "content"}
+                    or not isinstance(message["role"], str)
+                    or not isinstance(message["content"], str)):
+                raise ValueError(
+                    "DataX Open/Close messages must contain string role/content only; "
+                    "normalize legacy reasoning_content/loss/tool_calls before training"
+                )
             header = ("\n" if index else "") + f"{message['role'].capitalize()}: "
             sample.append((header, False))
-            if message.get("reasoning_content"):
-                sample.append((
-                    "<think>" + message["reasoning_content"] + "</think>\n",
-                    message["role"] == "assistant",
-                ))
-            sample.append((message["content"], message["role"] == "assistant"))
+            supervise = message["role"] == "assistant" and (
+                train_turns_mask is None or train_turns_mask[index]
+            )
+            # Current CoT already includes <think>...</think> in content.
+            # Masked messages stay in context, but contribute no target tokens.
+            sample.append((message["content"], supervise))
         return sample
-    
+
     def _text_to_sample(self, record):
         # DataX text already includes its context; do not duplicate meta or add QA.
         return [(record["text"], True)]
 
     def _to_sample(self, record):
         if "messages" in record:
-            return self._messages_to_sample(record["messages"])
+            meta = record.get("meta") or {}
+            if record.get("tools") or meta.get("tools"):
+                raise ValueError("tool definitions are not part of the DataX Open/Close role/content schema")
+            return self._messages_to_sample(record["messages"], meta.get("train_turns_mask"))
         elif "text" in record:
             return self._text_to_sample(record)
         else:
@@ -60,8 +78,9 @@ class PretrainDataLoader:
 
     def _encode(self, sample):
         """
-        Return (ids, labels). Raw text, assistant content and final EOS keep
-        their token ids; conversation prompts and role headers are -100.
+        Return (ids, labels). Raw text and enabled assistant content are targets;
+        conversation prompts/disabled turns/role headers are -100. Final EOS
+        follows the last segment's supervision flag.
         Training shifts targets once, so the first token is context only.
         
         sample = [
@@ -83,7 +102,7 @@ class PretrainDataLoader:
             ids.extend(tokens)
             labels.extend(tokens if train_on_text else [IGNORE_INDEX] * len(tokens))
         ids.append(self.eos_token_id)
-        labels.append(self.eos_token_id)
+        labels.append(self.eos_token_id if sample and sample[-1][1] else IGNORE_INDEX)
         if self.max_seq_len is not None and len(ids) > self.max_seq_len:
             # Drop the tail, keeping token IDs and loss masks aligned.
             ids = ids[:self.max_seq_len]
@@ -114,7 +133,9 @@ class PretrainDataLoader:
         jsonl_files = find_jsonl_files(self.root, load_round=self._load_round)
         self._load_round += 1
         if self.rank == 0:
-            print(f"[Rank0] Found {len(jsonl_files)} jsonl files.", flush=True)
+            raw_bytes = sum(path.stat().st_size for path in jsonl_files)
+            print(f"[Rank0] Load round={self._load_round}: files={len(jsonl_files)}, "
+                  f"raw_bytes={raw_bytes:,}, raw_GB={raw_bytes / 1e9:.3f}", flush=True)
         records = load_jsonl_files(jsonl_files, self.num_workers, self.rank, self.world_size)
 
         def _encode_record(record):
@@ -135,6 +156,9 @@ class PretrainDataLoader:
                 for future in progress:
                     encoded[futures[future]] = future.result()
 
+        # Fully masked/truncated records have no next-token target (CE would be NaN).
+        encoded = [row for row in encoded if any(t != IGNORE_INDEX for t in row[1][1:])]
+        del records, futures
         encoded.sort(key=lambda row: len(row[0]))
         batches = [
             encoded[start:start + self.batch_size]

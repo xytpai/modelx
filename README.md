@@ -1,11 +1,12 @@
 # ModelX
 
 Model architecture, training, and inference code, separated from
-[DataX](https://huggingface.co/datasets/xytpai/datax).
+[DataX Open](https://huggingface.co/datasets/xytpai/datax-open) and
+[DataX Close](https://huggingface.co/datasets/xytpai/datax-close).
 
-This is a code-only migration of the original DataX implementation. Model
-behavior, checkpoint formats, and runtime defaults are unchanged. No datasets,
-trained weights, caches, or source repository history are included.
+This repository contains the model/training code, not datasets or trained
+weights. The loader targets the current DataX Open/Close text and conversation
+schemas; model architecture and checkpoint formats are unchanged.
 
 ## Layout
 
@@ -30,57 +31,62 @@ compatibility. Use explicit output/checkpoint paths if preferred.
 
 ## External data
 
-This repository contains **no training data**. Point `--data-dir` at an external
-JSONL file or directory. The separate dataset repository is
-[xytpai/datax](https://huggingface.co/datasets/xytpai/datax).
+This repository contains **no training data**. Current dataset repositories:
+
+- [xytpai/datax-open](https://huggingface.co/datasets/xytpai/datax-open):
+  books, wiki, periodicals and code (`text`), plus QA (`messages`).
+- [xytpai/datax-close](https://huggingface.co/datasets/xytpai/datax-close):
+  books (`text`) and single/multi-turn QA including CoT (`messages`).
+  Private access and the relevant data rights are required.
 
 ~~~bash
-# Log in with an account that has access if the dataset is private.
+hf download xytpai/datax-open --repo-type dataset --local-dir datax/datax-open
+# Authenticate locally with an account that has access to the private dataset.
 hf auth login
-
-# Download only data and its checksums; do not overwrite ModelX's README.
-hf download xytpai/datax --repo-type dataset --local-dir datax
-
-# Verify all downloaded JSONL files.
-md5sum -c MD5SUMS
+hf download xytpai/datax-close --repo-type dataset --local-dir datax/datax-close
+(cd datax/datax-open && sha256sum -c SHA256SUMS)
+(cd datax/datax-close && sha256sum -c SHA256SUMS)
 ~~~
 
-The loader supports `messages` conversations and `text` records from books,
-wiki, periodicals and code. Text is encoded **as stored**, including its existing
-titles, chapter context and code fences; `meta` is not added to model input.
-There is no extra continuation instruction, title/chapters prefix, or
-`User:/Assistant:` wrapper for text. Text tokens and final EOS use standard
-next-token loss (the first token is context, with no BOS added); there is no
-artificial opening/answer split. Conversations retain the existing role template
-and assistant-only supervision, matching the chat inference template.
+`--data-dir` accepts the combined download root (`datax/` above), either dataset
+repository, a `data/` or subset directory, or a single JSONL file. Recognized
+repository/download roots load **only published `data/` trees**, not build
+archives, indexes, licenses or maintenance files. No category names (including
+`agent` or `cot`) are blacklisted; payload schema determines how a record loads.
 
-Records and encoded samples are still loaded into memory rather than streamed,
-and sequences exceeding `max_seq_len` are tail-truncated as before.
+- **Text:** encode `text` exactly as stored, including existing book titles,
+  author/chapter context, Markdown and code fences. No extra metadata, prompt,
+  role wrapper or opening/answer split. Use standard next-token loss plus EOS.
+- **Conversations:** preserve message order and every string `role/content`.
+  Retain the existing `User:/Assistant:` role template used by chat inference.
+  Supervise assistant content only. If `meta.train_turns_mask` is present, it
+  must be a boolean list aligned with **all messages**; disabled turns remain
+  context but contribute no loss. The final EOS follows the final turn's mask.
+- **CoT:** current Close QA already stores `<think>...</think>` inside
+  `assistant.content`. Do not wrap it again or reconstruct legacy
+  `reasoning_content`. Legacy message fields / nonempty tool definitions are
+  rejected explicitly rather than silently discarded; this is not a tool-agent
+  serializer. Other metadata is never added to model input.
 
-CoT messages additionally render `reasoning_content` as
-`<think>...</think>` before the original `content`. Assistant reasoning and
-answers are supervised by role, ignoring source `loss` flags, just like ordinary
-QA. Final EOS, truncation, reading and batching are unchanged.
+All published categories from both datasets share **one 4 GB raw-file budget per
+load** (`LOAD_BYTES = 4_000_000_000` in `dataloader/utils.py`), not 4 GB per category
+or per GPU. Paths are deterministically shuffled with seed 42 and grouped by
+actual file sizes; each group is at most 4 GB unless a single file exceeds the
+budget (then it loads alone). Each loader pass selects the next group; all groups
+are visited before cycling. DDP ranks select the same group, then shard records.
+Small datasets fit in one group. An explicit single file is loaded as-is.
 
-Agent tool definitions/calls are not supported in this update. The file finder
-temporarily excludes `agent/` directories, including explicit paths under
-`data/agent/`. Other subsets, including `cot/`, load normally. This only changes
-local file selection; it does not delete data or update the remote dataset.
-Long CoT may be truncated by the existing `max_seq_len`; choose the context
-length and subset accordingly. No new CLI options or streaming are introduced.
+File discovery uses `stat`, **not a full line-count scan**. Rank 0 logs the load
+round, file count and actual raw bytes before reading. Records/features for the
+current group are still held in memory; 4 GB is not a decoded RAM limit. Features
+with no supervised next-token targets after masking/truncation are skipped.
+Existing DDP behavior still uses the minimum batch count across ranks and fails
+if a rank has no usable samples in a group.
 
-When scanning directories, code JSONL shards are loaded in rotating groups
-targeting **32 GB of raw files per load** (`32_000_000_000` bytes). The file count
-is `floor(number_of_code_files * 32GB / total_code_bytes)`, clamped to
-`[1, number_of_code_files]`. Files are shuffled once with fixed seed 42; each
-loader pass selects the next group, with a possibly smaller final group, then
-cycles back to the first. All ranks select the same group before record sharding.
-This is an average-size estimate, **not a hard file-size or RAM limit**: uneven
-or oversized shards can exceed 32 GB, and decoded records/features need extra
-memory. Other categories still load normally on every pass. An explicitly
-specified single JSONL file is still loaded as-is. Restarting training starts
-file rotation from the first group; checkpoint/data-cursor handling is unchanged.
-No source files are deleted or changed.
+Sequences exceeding `max_seq_len` are still tail-truncated (no packing/windowing).
+The releases contain longer records; 8192 is a dataset recommendation, not a
+hard maximum. Restarting training starts file rotation from the first group;
+checkpoint/data-cursor handling is unchanged. No source data is modified.
 
 ## Training
 
@@ -92,15 +98,16 @@ memory; this example is not a memory benchmark.
 OMP_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false \
 torchrun --standalone --nproc-per-node=8 train.py \
   --model 2B --steps 1000000 --batch-size 4 --max-seq-len 4096 \
-  --data-dir /home/yuxu/upstream/datax/data --num-workers 16 --lr 3e-4 \
+  --data-dir /mnt/data/yuxu/datax-full-20261210 --num-workers 16 --lr 3e-4 \
   --output-dir checkpoints/datax-2B \
   --log-interval 100 --save-interval 2000 --keep-checkpoints 1
 ~~~
 
 `data/` is an externally prepared local dataset directory, not included in this
 repository. Set `--data-dir` to your actual data location if different.
-The loader currently excludes Agent directories; long CoT is subject to the
-existing 4096-token tail truncation in this example.
+Both Open and Close participate in the same 4 GB rotation. Long text/CoT is
+subject to the existing 4096-token tail truncation in this example. For startup
+diagnostics, use `--log-interval 1` to see the first optimizer step.
 
 A fresh output directory trains from random initialization. Existing checkpoints
 resume weights and progress with a fresh AdamW optimizer. `--steps` is the

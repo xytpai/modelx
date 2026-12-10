@@ -377,10 +377,95 @@ def loader_summary_worker(output, backend, count):
         dist.destroy_process_group()
 
 
+
+def test_current_release_rotation_and_masking_with_two_cpu_ranks(tmp_path):
+    result = launch(tmp_path / "release-rotation", "release-rotation")
+    logs = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{"step"')]
+    assert [row["step"] for row in logs] == list(range(1, 9))
+    rounds = [line for line in result.stdout.splitlines() if line.startswith("[Rank0] Load round=")]
+    assert len(rounds) == 4
+
+
+def release_rotation_worker(output):
+    from collections import Counter
+    from dataloader import PretrainDataLoader
+    import dataloader.utils as utils
+
+    class CharacterTokenizer:
+        eos_token_id = 0
+        def encode(self, text, add_special_tokens=False):
+            return [ord(c) % 100 + 2 for c in text]
+
+    class TrackingLoader(PretrainDataLoader):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.paths = []
+
+        def __iter__(self):
+            self.paths.append(utils.find_jsonl_files(self.root, load_round=self._load_round))
+            yield from super().__iter__()
+
+    dist.init_process_group("gloo", timeout=timedelta(seconds=60))
+    rank = dist.get_rank()
+    try:
+        data = output / "release"
+        paths = [
+            data / "datax-open/data/code/one.jsonl",
+            data / "datax-open/data/wiki/one.jsonl",
+            data / "datax-close/data/qa/one.jsonl",
+        ]
+        if rank == 0:
+            for index, path in enumerate(paths):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                records = [{"text": "Text" * 100 + str(index)} for _ in range(4)]
+                if index == 2:
+                    # Rank 0 drops one all-masked sample; rank 1 still has two.
+                    # Leave 2 versus 3 usable rows so DDP trains 2 common batches.
+                    records = [{
+                        "meta": {"train_turns_mask": [False, i != 0]},
+                        "messages": [
+                            {"role": "user", "content": "Q"},
+                            {"role": "assistant", "content": "<think>R</think>A"},
+                        ],
+                    } for i in range(6)]
+                path.write_text("".join(json.dumps(row) + "\n" for row in records))
+        dist.barrier()
+        sizes = [path.stat().st_size for path in paths]
+        utils.LOAD_BYTES = max(sizes)
+        assert sum(sorted(sizes)[:2]) > utils.LOAD_BYTES  # Exactly one file/group.
+        torch.manual_seed(5)
+        args = ModelArgs(name="tiny-dense", dim=16, n_layers=1, n_heads=2,
+                         n_kv_heads=1, head_dim=8, vocab_size=128, ffn_type="dense",
+                         intermediate_size=24, num_experts=0, num_activated_experts=0,
+                         max_seq_len=128)
+        model = DDP(Transformer(args), broadcast_buffers=False)
+        loader = TrackingLoader(CharacterTokenizer(), data, max_seq_len=128,
+                                rank=rank, world_size=2, num_workers=1)
+        steps, value = training.train(
+            model, loader, torch.optim.SGD(model.parameters(), lr=.01),
+            output=output, max_steps=8, save_interval=8, log_interval=1,
+        )
+        assert steps == 8 and torch.isfinite(torch.tensor(value))
+        assert len(loader.paths) == 4
+        assert Counter(p for group in loader.paths[:3] for p in group) == Counter(paths)
+        assert loader.paths[3] == loader.paths[0]
+        peers = [None, None]
+        dist.all_gather_object(peers, loader.paths)
+        assert peers[0] == peers[1]
+        for parameter in model.parameters():
+            tensors = [torch.empty_like(parameter) for _ in range(2)]
+            dist.all_gather(tensors, parameter)
+            torch.testing.assert_close(tensors[0], tensors[1], atol=0, rtol=0)
+    finally:
+        dist.destroy_process_group()
+
+
 if __name__ == "__main__":
     mode, directory, backend = sys.argv[1:4]
     output = Path(directory)
-    if mode == "loader-summary":
+    if mode == "release-rotation":
+        release_rotation_worker(output)
+    elif mode == "loader-summary":
         loader_summary_worker(output, backend, int(sys.argv[4]))
     elif mode == "books-mixed":
         books_mixed_worker(output)
