@@ -250,11 +250,11 @@ def test_torchrun_cli_moe_resume_and_single_gpu_inference(tmp_path):
 def test_book_and_qa_ddp_matches_global_token_weighted_reference(tmp_path):
     result = launch(tmp_path / "books-mixed", "books-mixed")
     logs = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{"step"')]
-    assert len(logs) == 1 and logs[0]["loss_tokens"] == 22
+    assert len(logs) == 1 and logs[0]["loss_tokens"] in (21, 22)
 
 
 def books_mixed_worker(output):
-    """Raw book LM on one rank and assistant-only QA on the other."""
+    """Book suffix prediction on one rank and assistant-only QA on the other."""
     from dataloader import PretrainDataLoader
 
     class CharacterTokenizer:
@@ -291,11 +291,13 @@ def books_mixed_worker(output):
             for line in data.read_text().splitlines()
         ]
         target_counts = [(b["labels"][:, 1:] != -100).sum().item() for b in ref_batches]
-        assert target_counts == [20, 2]
-        # Independent raw-text check: no prompt, title, or artificial split.
+        assert target_counts[0] in (19, 20) and target_counts[1] == 2
+        # Original tokens stay intact; the first 5%-10% are context-only.
         expected_ids = CharacterTokenizer().encode("ABCDEFGHIJKLMNOPQRST") + [0]
         assert ref_batches[0]["input_ids"][0, :21].tolist() == expected_ids
-        assert ref_batches[0]["labels"][0, :21].tolist() == expected_ids
+        prefix = 21 - target_counts[0]
+        assert prefix in (1, 2)
+        assert ref_batches[0]["labels"][0, :21].tolist() == [-100] * prefix + expected_ids[prefix:]
         ref_optimizer = torch.optim.SGD(reference.parameters(), lr=0.01)
         ref_optimizer.zero_grad(set_to_none=True)
         expected = 0
@@ -320,7 +322,7 @@ def books_mixed_worker(output):
             torch.testing.assert_close(param, dict(reference.named_parameters())[name], atol=1e-6, rtol=1e-5)
         if rank == 0:
             progress = training.load_checkpoint(output)[2]["progress"]
-            assert progress["loss_tokens"] == 22
+            assert progress["loss_tokens"] == sum(target_counts)
             assert progress["input_tokens"] == sum(int(b["attention_mask"].sum()) for b in ref_batches)
     finally:
         dist.destroy_process_group()

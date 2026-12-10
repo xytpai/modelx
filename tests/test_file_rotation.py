@@ -144,8 +144,9 @@ def test_loader_rotates_all_categories_independently_of_training_step(tmp_path, 
         for loader in loaders:
             loader.set_epoch(step)
             for batch in loader:
-                labels = batch["labels"][0]
-                texts.append("".join(chr(v) for v in labels.tolist() if v > 0))
+                ids = batch["input_ids"][0]
+                length = int(batch["attention_mask"][0].sum())
+                texts.append("".join(chr(v) for v in ids[:length - 1].tolist()))
         actual.append(Counter(texts))
     for i, group in enumerate(expected_groups):
         assert actual[i] == Counter(f"{p.stem}{j}" for p in group for j in range(16))

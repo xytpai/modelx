@@ -1,3 +1,4 @@
+import hashlib
 import random
 import sys
 import torch
@@ -62,8 +63,12 @@ class PretrainDataLoader:
         return sample
 
     def _text_to_sample(self, record):
-        # DataX text already includes its context; do not duplicate meta or add QA.
-        return [(record["text"], True)]
+        # Keep text distinct from conversation segments: encode once, mask by token.
+        # DataX already includes its context; do not duplicate meta or add QA.
+        text = record["text"]
+        if not isinstance(text, str):
+            raise ValueError("text must be a string")
+        return text
 
     def _to_sample(self, record):
         if "messages" in record:
@@ -78,10 +83,10 @@ class PretrainDataLoader:
 
     def _encode(self, sample):
         """
-        Return (ids, labels). Raw text and enabled assistant content are targets;
-        conversation prompts/disabled turns/role headers are -100. Final EOS
-        follows the last segment's supervision flag.
-        Training shifts targets once, so the first token is context only.
+        Return (ids, labels). Raw text uses a 5%-10% context-only token prefix;
+        the remaining text is supervised. Conversation prompts/disabled turns/
+        role headers are -100; enabled assistant content is supervised. Final EOS
+        follows the last segment's supervision flag. Training shifts targets once.
         
         sample = [
             ("User: ", False),
@@ -96,17 +101,32 @@ class PretrainDataLoader:
             [-100, -100, -100, -100, -100, -100, -100, -100, -100, -100, -100, -100, -100, -100, -100, -100, -100, -100, -100, 31572, 0],
         )
         """
+        raw_text = sample if isinstance(sample, str) else None
+        if raw_text is not None:
+            sample = [(raw_text, True)]
         ids, labels = [], []
         for text, train_on_text in sample:
             tokens = [int(token) for token in self.tokenizer.encode(text, add_special_tokens=False)]
             ids.extend(tokens)
             labels.extend(tokens if train_on_text else [IGNORE_INDEX] * len(tokens))
+        text_tokens = len(ids)  # Exclude the appended EOS from the prefix ratio.
         ids.append(self.eos_token_id)
         labels.append(self.eos_token_id if sample and sample[-1][1] else IGNORE_INDEX)
         if self.max_seq_len is not None and len(ids) > self.max_seq_len:
             # Drop the tail, keeping token IDs and loss masks aligned.
             ids = ids[:self.max_seq_len]
             labels = labels[:self.max_seq_len]
+        if raw_text is not None:
+            retained = min(text_tokens, len(ids))
+            if retained:
+                # Apply AFTER truncation; long originals must not mask the whole window.
+                # Integer bounds give 5%-10% for normal lengths; tiny texts use >=1 token.
+                low = max(1, (retained + 19) // 20)
+                high = max(low, retained // 10)
+                digest = hashlib.blake2b(raw_text.encode("utf-8"), digest_size=8).digest()
+                rng = random.Random(self.seed ^ int.from_bytes(digest, "big"))
+                prefix = rng.randint(low, high)
+                labels[:prefix] = [IGNORE_INDEX] * prefix
         return ids, labels
 
     def _collate(self, rows):
@@ -186,7 +206,7 @@ class PretrainDataLoader:
 if __name__ == "__main__":
     from transformers import AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-0.5B")
-    loader = PretrainDataLoader(tokenizer, "../data/qa", batch_size=2, max_seq_len=4096)
+    loader = PretrainDataLoader(tokenizer, "../data/qa", batch_size=2, max_seq_len=8192)
     for batch in loader:
         print(batch["input_ids"].shape, batch["labels"].shape)
         break

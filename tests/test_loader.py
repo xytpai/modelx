@@ -115,9 +115,12 @@ def test_text_sources_preserve_exact_text_and_ignore_meta(tmp_path, source, text
     original = deepcopy(r)
     loader = Loader(Tokenizer(), tmp_path / source)
     sample = loader._to_sample(r)
-    assert sample == [(text, True)]
+    assert sample == text
     ids, labels = loader._encode(sample)
-    assert ids == labels == Tokenizer().encode(text) + [Tokenizer.eos_token_id]
+    assert ids == Tokenizer().encode(text) + [Tokenizer.eos_token_id]
+    prefix = next(i for i, value in enumerate(labels) if value != IGNORE_INDEX)
+    assert max(1, (len(text) + 19) // 20) <= prefix <= max(1, len(text) // 10)
+    assert labels == [IGNORE_INDEX] * prefix + ids[prefix:]
     assert r == original
 
 
@@ -134,12 +137,15 @@ def test_saved_context_and_literal_markers_are_not_rewritten(tmp_path, text, met
     original = deepcopy(record)
     path = write(tmp_path / "one.jsonl", record)
     loader = Loader(Tokenizer(), path, num_workers=1)
-    assert loader._to_sample(record) == [(text, True)]
+    assert loader._to_sample(record) == text
     batch = next(iter(loader))
     width = len(text) + 1
     expected = Tokenizer().encode(text) + [Tokenizer.eos_token_id]
     assert batch["input_ids"][0, :width].tolist() == expected
-    assert batch["labels"][0, :width].tolist() == expected
+    labels = batch["labels"][0, :width].tolist()
+    prefix = next(i for i, value in enumerate(labels) if value != IGNORE_INDEX)
+    assert max(1, (len(text) + 19) // 20) <= prefix <= max(1, len(text) // 10)
+    assert labels == [IGNORE_INDEX] * prefix + expected[prefix:]
     assert (batch["labels"][0, width:] == IGNORE_INDEX).all()
     assert record == original
 
@@ -174,7 +180,7 @@ def test_mixed_recursive_loading_padding_and_real_eos(tmp_path):
         assert (ids[length:] == 0).all()
         assert (labels[length:] == IGNORE_INDEX).all()
         assert (mask[:length] == 1).all() and (mask[length:] == 0).all()
-    assert int((batch["labels"] != IGNORE_INDEX).sum()) == 4 + 6 + 4
+    assert int((batch["labels"] != IGNORE_INDEX).sum()) == 3 + 5 + 4
     assert int((batch["labels"][:, 1:] != IGNORE_INDEX).sum()) == 3 + 5 + 4
 
 
@@ -186,19 +192,28 @@ def test_qa_and_text_tail_truncation_preserves_ids_and_labels(tmp_path, record):
     path = write(tmp_path / "one.jsonl", record)
     first_answer = next(i for i, label in enumerate(labels) if label != IGNORE_INDEX)
     limits = (None, len(ids) + 1, len(ids), len(ids) - 1, first_answer + 1)
-    if first_answer > 0:  # Text has no masked prompt; avoid a zero-length limit.
+    if first_answer > 0:
         limits += (first_answer,)
     for limit in limits:
         limited = Loader(Tokenizer(), path, max_seq_len=limit, num_workers=2)
-        assert limited._encode(sample) == (ids[:limit], labels[:limit])
-        if not any(t != IGNORE_INDEX for t in labels[:limit][1:]):
+        limited_ids, limited_labels = limited._encode(sample)
+        assert limited_ids == ids[:limit]
+        if "text" in record:
+            # Prefix length is recomputed against the retained token window.
+            retained = min(len(ids) - 1, len(limited_ids))
+            prefix = sum(1 for t in limited_labels if t == IGNORE_INDEX)
+            assert max(1, (retained + 19) // 20) <= prefix <= max(1, retained // 10)
+            assert limited_labels == [IGNORE_INDEX] * prefix + limited_ids[prefix:]
+        else:
+            assert limited_labels == labels[:limit]
+        if not any(t != IGNORE_INDEX for t in limited_labels[1:]):
             assert list(limited) == []  # No supervised next-token targets remain.
             continue
         batch = next(iter(limited))
         length = len(ids[:limit])
         assert int(batch["attention_mask"].sum()) == length
         assert batch["input_ids"][0, :length].tolist() == ids[:limit]
-        assert batch["labels"][0, :length].tolist() == labels[:limit]
+        assert batch["labels"][0, :length].tolist() == limited_labels
         assert (batch["labels"][0, length:] == IGNORE_INDEX).all()
         if limit is not None:
             assert batch["input_ids"].shape[1] <= limit

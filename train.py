@@ -117,7 +117,7 @@ def train(model, loader, optimizer, *, output, max_steps,
                 tokens, labels = batch["input_ids"].to(device), batch["labels"].to(device)
                 optimizer.zero_grad(set_to_none=True)
                 with torch.autocast(device.type, dtype=torch.bfloat16):
-                    # Shift once for raw-text LM and assistant-only conversation loss.
+                    # Shift once for text-suffix and assistant-only conversation loss.
                     # Conversation prompts and padding are already masked by the loader.
                     loss = token_loss(model(tokens)[:, :-1], labels[:, 1:])
                 batch_inputs = int(batch["attention_mask"].sum())

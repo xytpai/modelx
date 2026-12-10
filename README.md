@@ -25,7 +25,8 @@ schemas; model architecture and checkpoint formats are unchanged.
 | `7B` | Dense SwiGLU | 7.420B | 32 | 4096 |
 | `13B` | MoE, 8 experts / top-2 | 12.713B total | 36 | 3072 |
 
-All presets use a 4096-token context and a 152064-entry vocabulary.
+Presets default to a 4096-token context and a 152064-entry vocabulary.
+The training example explicitly requests **8192 tokens** for a fresh run.
 Legacy default checkpoint paths remain `checkpoints/datax-<model>` for
 compatibility. Use explicit output/checkpoint paths if preferred.
 
@@ -54,9 +55,15 @@ repository/download roots load **only published `data/` trees**, not build
 archives, indexes, licenses or maintenance files. No category names (including
 `agent` or `cot`) are blacklisted; payload schema determines how a record loads.
 
-- **Text:** encode `text` exactly as stored, including existing book titles,
-  author/chapter context, Markdown and code fences. No extra metadata, prompt,
-  role wrapper or opening/answer split. Use standard next-token loss plus EOS.
+- **Text continuation:** encode `text` exactly once as stored, including book
+  titles, author/chapter context, Markdown and code fences. No extra metadata,
+  instruction or role wrapper. After truncation, use the first **5%-10% of retained
+  text tokens** as context only (`labels = -100`); supervise only the remaining
+  suffix and EOS if retained. EOS is not included in the prefix-length calculation.
+  The integer split is deterministically sampled from this range using the text
+  and training seed, independent of rank/thread scheduling. Very short texts use
+  at least one context token; no text token is removed or re-encoded at the split.
+  The model remains causal, with the existing one-token target shift.
 - **Conversations:** preserve message order and every string `role/content`.
   Retain the existing `User:/Assistant:` role template used by chat inference.
   Supervise assistant content only. If `meta.train_turns_mask` is present, it
@@ -90,14 +97,14 @@ checkpoint/data-cursor handling is unchanged. No source data is modified.
 
 ## Training
 
-Run from the repository root. Example: 8-GPU DDP, batch size 4 per GPU
-(32 globally). Adjust GPU count, batch size and context length to available
+Run from the repository root. Example: 8-GPU DDP, **8192-token context**,
+batch size 1 per GPU (8 globally). Adjust GPU count, batch size and context length to available
 memory; this example is not a memory benchmark.
 
 ~~~bash
 OMP_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false \
 torchrun --standalone --nproc-per-node=8 train.py \
-  --model 2B --steps 1000000 --batch-size 4 --max-seq-len 4096 \
+  --model 2B --steps 1000000 --batch-size 1 --max-seq-len 8192 \
   --data-dir /mnt/data/yuxu/datax-full-20261210 --num-workers 16 --lr 3e-4 \
   --output-dir checkpoints/datax-2B \
   --log-interval 100 --save-interval 2000 --keep-checkpoints 1
@@ -106,12 +113,17 @@ torchrun --standalone --nproc-per-node=8 train.py \
 `data/` is an externally prepared local dataset directory, not included in this
 repository. Set `--data-dir` to your actual data location if different.
 Both Open and Close participate in the same 4 GB rotation. Long text/CoT is
-subject to the existing 4096-token tail truncation in this example. For startup
+subject to the 8192-token tail truncation in this example. For startup
 diagnostics, use `--log-interval 1` to see the first optimizer step.
 
 A fresh output directory trains from random initialization. Existing checkpoints
 resume weights and progress with a fresh AdamW optimizer. `--steps` is the
-cumulative optimizer-step target.
+cumulative optimizer-step target. On resume, model configuration (including
+`max_seq_len`) comes from the checkpoint: `--max-seq-len 8192` does **not** override
+an existing 4096-token run. Training and inference both use
+`checkpoints/datax-2B`. Check its saved `config.json` before resuming: reusing this
+directory does not change the saved context length, and existing checkpoints
+are not automatically rewritten.
 
 Training uses BF16 autocast and FP32 parameters; each DDP rank holds a full
 model and optimizer. There is no parameter sharding or activation checkpointing.
@@ -122,14 +134,15 @@ The example saves every 2000 steps and retains the newest checkpoint.
 Run from the repository root after training has saved a checkpoint:
 
 ~~~bash
-python3 infer.py --model 2B --prompt "你好，请介绍一下自己。"
-python3 infer.py --model 2B --prompt "我为什么是我?"
-python3 infer.py --model 2B --prompt "世界上最高的是什么山"
-python3 infer.py --model 2B --prompt "世界上最可怕的物种是啥？并说明为啥可怕"
+python3 infer.py --checkpoint checkpoints/datax-2B --prompt "你好，请介绍一下自己。"
+python3 infer.py --checkpoint checkpoints/datax-2B --prompt "我为什么是我?"
+python3 infer.py --checkpoint checkpoints/datax-2B --prompt "世界上最高的是什么山"
+python3 infer.py --checkpoint checkpoints/datax-2B --prompt "世界上最可怕的物种是啥？并说明为啥可怕"
 ~~~
 
-`--model 2B` loads from `checkpoints/datax-2B`, matching the training example.
-Use `--checkpoint` to select another checkpoint directory.
+The inference examples load `checkpoints/datax-2B`, matching the training
+example. `--model 2B` alone selects the same directory; use `--checkpoint`
+to select another path.
 Use `--temperature 0.7` for sampling or `--max-new-tokens 256` to change the
 generation budget. Decoding is greedy by default; there is no KV cache.
 

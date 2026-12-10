@@ -137,6 +137,9 @@ def test_text_prefix_and_metadata_stay_separate():
     }}
     loader = PretrainDataLoader(Tokenizer(), "/unused")
     sample = loader._to_sample(record)
-    assert sample == [(record["text"], True)]
+    assert sample == record["text"]
     ids, labels = loader._encode(sample)
-    assert ids == labels == Tokenizer().encode(record["text"]) + [0]
+    assert ids == Tokenizer().encode(record["text"]) + [0]
+    prefix = next(i for i, value in enumerate(labels) if value != IGNORE_INDEX)
+    assert 1 <= prefix <= len(record["text"]) // 10
+    assert labels == [IGNORE_INDEX] * prefix + ids[prefix:]
