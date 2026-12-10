@@ -22,6 +22,11 @@ class Tokenizer:
         assert add_special_tokens is False
         return [ord(c) for c in text]
 
+    def __call__(self, text, add_special_tokens=False, return_offsets_mapping=False):
+        assert return_offsets_mapping is True
+        return {"input_ids": self.encode(text, add_special_tokens=add_special_tokens),
+                "offset_mapping": [(i, i + 1) for i in range(len(text))]}
+
 
 def qa(index=0):
     return {"id": str(index), "language": "zh", "meta": {"source": "DO_NOT_ENCODE"},
@@ -119,7 +124,7 @@ def test_text_sources_preserve_exact_text_and_ignore_meta(tmp_path, source, text
     ids, labels = loader._encode(sample)
     assert ids == Tokenizer().encode(text) + [Tokenizer.eos_token_id]
     prefix = next(i for i, value in enumerate(labels) if value != IGNORE_INDEX)
-    assert max(1, (len(text) + 19) // 20) <= prefix <= max(1, len(text) // 10)
+    assert min(128, max(1, (len(text) + 19) // 20)) <= prefix <= min(128, max(1, len(text) // 10))
     assert labels == [IGNORE_INDEX] * prefix + ids[prefix:]
     assert r == original
 
@@ -144,7 +149,7 @@ def test_saved_context_and_literal_markers_are_not_rewritten(tmp_path, text, met
     assert batch["input_ids"][0, :width].tolist() == expected
     labels = batch["labels"][0, :width].tolist()
     prefix = next(i for i, value in enumerate(labels) if value != IGNORE_INDEX)
-    assert max(1, (len(text) + 19) // 20) <= prefix <= max(1, len(text) // 10)
+    assert min(128, max(1, (len(text) + 19) // 20)) <= prefix <= min(128, max(1, len(text) // 10))
     assert labels == [IGNORE_INDEX] * prefix + expected[prefix:]
     assert (batch["labels"][0, width:] == IGNORE_INDEX).all()
     assert record == original
@@ -202,7 +207,7 @@ def test_qa_and_text_tail_truncation_preserves_ids_and_labels(tmp_path, record):
             # Prefix length is recomputed against the retained token window.
             retained = min(len(ids) - 1, len(limited_ids))
             prefix = sum(1 for t in limited_labels if t == IGNORE_INDEX)
-            assert max(1, (retained + 19) // 20) <= prefix <= max(1, retained // 10)
+            assert min(128, max(1, (retained + 19) // 20)) <= prefix <= min(128, max(1, retained // 10))
             assert limited_labels == [IGNORE_INDEX] * prefix + limited_ids[prefix:]
         else:
             assert limited_labels == labels[:limit]

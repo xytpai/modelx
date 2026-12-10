@@ -12,6 +12,7 @@ except ImportError:
     from utils import find_jsonl_files, load_jsonl_files
 
 IGNORE_INDEX = -100
+TEXT_PREFIX_MAX_CHARS = 128
 
 
 class PretrainDataLoader:
@@ -83,9 +84,10 @@ class PretrainDataLoader:
 
     def _encode(self, sample):
         """
-        Return (ids, labels). Raw text uses a 5%-10% context-only token prefix;
-        the remaining text is supervised. Conversation prompts/disabled turns/
-        role headers are -100; enabled assistant content is supervised. Final EOS
+        Return (ids, labels). Raw text uses a 5%-10% context-only token prefix,
+        capped at 128 original characters (no 20-token minimum). The suffix is
+        supervised. Conversation prompts/disabled turns/role headers are -100;
+        enabled assistant content is supervised. Final EOS
         follows the last segment's supervision flag. Training shifts targets once.
         
         sample = [
@@ -105,8 +107,26 @@ class PretrainDataLoader:
         if raw_text is not None:
             sample = [(raw_text, True)]
         ids, labels = [], []
+        offsets = None
         for text, train_on_text in sample:
-            tokens = [int(token) for token in self.tokenizer.encode(text, add_special_tokens=False)]
+            if raw_text is not None and len(raw_text) > TEXT_PREFIX_MAX_CHARS:
+                # Encode the whole text once. Offsets cap by characters without
+                # splitting/re-encoding text and changing BPE tokens at the boundary.
+                try:
+                    encoded = self.tokenizer(
+                        text, add_special_tokens=False, return_offsets_mapping=True,
+                    )
+                except (TypeError, NotImplementedError) as exc:
+                    raise ValueError(
+                        "text longer than 128 characters requires a tokenizer "
+                        "supporting return_offsets_mapping (e.g. the default fast tokenizer)"
+                    ) from exc
+                tokens = [int(token) for token in encoded["input_ids"]]
+                offsets = encoded["offset_mapping"]
+                if len(offsets) != len(tokens):
+                    raise ValueError("tokenizer offsets must align with input_ids")
+            else:
+                tokens = [int(token) for token in self.tokenizer.encode(text, add_special_tokens=False)]
             ids.extend(tokens)
             labels.extend(tokens if train_on_text else [IGNORE_INDEX] * len(tokens))
         text_tokens = len(ids)  # Exclude the appended EOS from the prefix ratio.
@@ -120,12 +140,18 @@ class PretrainDataLoader:
             retained = min(text_tokens, len(ids))
             if retained:
                 # Apply AFTER truncation; long originals must not mask the whole window.
-                # Integer bounds give 5%-10% for normal lengths; tiny texts use >=1 token.
+                # Sample 5%-10% of retained text tokens, with no 20-token minimum.
                 low = max(1, (retained + 19) // 20)
                 high = max(low, retained // 10)
                 digest = hashlib.blake2b(raw_text.encode("utf-8"), digest_size=8).digest()
                 rng = random.Random(self.seed ^ int.from_bytes(digest, "big"))
                 prefix = rng.randint(low, high)
+                if offsets is not None:
+                    # A token straddling character 128 belongs to the target suffix.
+                    for index, (_, end) in enumerate(offsets[:prefix]):
+                        if end > TEXT_PREFIX_MAX_CHARS:
+                            prefix = index
+                            break
                 labels[:prefix] = [IGNORE_INDEX] * prefix
         return ids, labels
 

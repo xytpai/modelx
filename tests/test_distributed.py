@@ -398,6 +398,11 @@ def release_rotation_worker(output):
         def encode(self, text, add_special_tokens=False):
             return [ord(c) % 100 + 2 for c in text]
 
+        def __call__(self, text, add_special_tokens=False, return_offsets_mapping=False):
+            assert return_offsets_mapping is True
+            return {"input_ids": self.encode(text, add_special_tokens=add_special_tokens),
+                    "offset_mapping": [(i, i + 1) for i in range(len(text))]}
+
     class TrackingLoader(PretrainDataLoader):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)

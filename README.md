@@ -55,15 +55,22 @@ repository/download roots load **only published `data/` trees**, not build
 archives, indexes, licenses or maintenance files. No category names (including
 `agent` or `cot`) are blacklisted; payload schema determines how a record loads.
 
-- **Text continuation:** encode `text` exactly once as stored, including book
-  titles, author/chapter context, Markdown and code fences. No extra metadata,
-  instruction or role wrapper. After truncation, use the first **5%-10% of retained
-  text tokens** as context only (`labels = -100`); supervise only the remaining
-  suffix and EOS if retained. EOS is not included in the prefix-length calculation.
-  The integer split is deterministically sampled from this range using the text
-  and training seed, independent of rank/thread scheduling. Very short texts use
-  at least one context token; no text token is removed or re-encoded at the split.
-  The model remains causal, with the existing one-token target shift.
+- **Text continuation only:** encode `text` exactly once as stored, including
+  book titles, author/chapter context, Markdown and code fences. No extra metadata,
+  instruction or role wrapper. After truncation, choose the first **5%-10% of
+  retained text tokens** as context, then **cap that prefix at 128 original
+  characters** (not 128 tokens). There is **no 20-token minimum**. Only the prefix
+  labels are `-100`; the remaining suffix and EOS (if retained) are supervised.
+  EOS is excluded from the ratio. The split is deterministic from the text and
+  training seed, independent of rank/thread scheduling. The character cap uses
+  tokenizer offsets and rounds down to a whole-token boundary: a token crossing
+  character 128 stays a target. Thus the cap may reduce the prefix below 5%.
+  Long text requires offset-mapping support (provided by the default fast Qwen
+  tokenizer); no substring re-encoding or approximate token/character conversion
+  is used. Very short texts use at least one context token before the cap; samples
+  with no next-token targets are skipped. All original input tokens are retained
+  up to the existing sequence-length truncation, with one causal target shift.
+  **This percentage/128-character rule never applies to `messages` conversations.**
 - **Conversations:** preserve message order and every string `role/content`.
   Retain the existing `User:/Assistant:` role template used by chat inference.
   Supervise assistant content only. If `meta.train_turns_mask` is present, it
